@@ -128,17 +128,136 @@ func (s Sample) Mean() float64 {
 	if len(s.Xs) == 0 || s.Weights == nil {
 		return Mean(s.Xs)
 	}
-
-	m, wsum := 0.0, 0.0
-	for i, x := range s.Xs {
-		// Use weighted incremental mean:
-		//   m_i = (1 - w_i/wsum_i) * m_(i-1) + (w_i/wsum_i) * x_i
-		//       = m_(i-1) + (x_i - m_(i-1)) * (w_i/wsum_i)
-		w := s.Weights[i]
-		wsum += w
-		m += (x - m) * w / wsum
+	if s.hasUniformWeights() {
+		// Uniform weights carry the same information as no weights.
+		return Mean(s.Xs)
 	}
-	return m
+	return s.weightedMean()
+}
+
+// kahanSum is a Kahan–Babuška–Neumaier compensated summation
+// accumulator. It keeps the rounding error of a sequence of additions
+// on the order of a single ulp regardless of the order in which the
+// values are added, which makes weighted statistics effectively
+// independent of the ordering of the observations.
+type kahanSum struct {
+	sum, corr float64
+}
+
+func (k *kahanSum) add(x float64) {
+	t := k.sum + x
+	if math.Abs(k.sum) >= math.Abs(x) {
+		k.corr += (k.sum - t) + x
+	} else {
+		k.corr += (x - t) + k.sum
+	}
+	k.sum = t
+}
+
+func (k kahanSum) value() float64 {
+	return k.sum + k.corr
+}
+
+// hasUniformWeights reports whether the Sample has non-nil weights and
+// every weight is the same strictly positive value.
+func (s Sample) hasUniformWeights() bool {
+	if s.Weights == nil || len(s.Weights) == 0 {
+		return false
+	}
+	w0 := s.Weights[0]
+	if !(w0 > 0) {
+		return false
+	}
+	for _, w := range s.Weights[1:] {
+		if w != w0 {
+			return false
+		}
+	}
+	return true
+}
+
+// weightScale returns the largest weight, used to normalize the
+// weights so that weighted moments are independent of the overall
+// scale of the weights and cannot overflow or underflow when the
+// weights are very large or very small. It returns 0 if there is no
+// positive weight.
+func (s Sample) weightScale() float64 {
+	scale := 0.0
+	for _, w := range s.Weights {
+		if w > scale {
+			scale = w
+		}
+	}
+	return scale
+}
+
+// weightedSums computes the total normalized weight V1 = Σw_i, the
+// sum of the squared normalized weights V2 = Σw_i², and the weighted
+// value sum Σw_i·x_i. Weights are normalized by the largest weight,
+// so the results are homogeneous of degree zero in the weights.
+func (s Sample) weightedSums() (sumW, sumW2, sumWX float64) {
+	scale := s.weightScale()
+	if scale == 0 {
+		return 0, 0, 0
+	}
+	var sw, sw2, swx kahanSum
+	for i, x := range s.Xs {
+		w := s.Weights[i] / scale
+		sw.add(w)
+		sw2.add(w * w)
+		swx.add(w * x)
+	}
+	return sw.value(), sw2.value(), swx.value()
+}
+
+// weightedMean returns the reliability-weighted mean Σw_i·x_i / Σw_i.
+// It returns NaN if there is no positive weight.
+func (s Sample) weightedMean() float64 {
+	sumW, _, sumWX := s.weightedSums()
+	if sumW == 0 {
+		return math.NaN()
+	}
+	return sumWX / sumW
+}
+
+// weightedStats returns the reliability-weighted mean, the unbiased
+// weighted sample variance, and the Kish effective sample size
+// n_eff = (Σw_i)² / Σw_i².
+//
+// For reliability weights (weights expressing the relative precision
+// of the observations), the unbiased estimator of the variance is
+//
+//	s² = Σ w_i (x_i - μ)² / (V1 - V2/V1)
+//
+// where V1 = Σw_i and V2 = Σw_i². The variance of the weighted mean
+// is s²/n_eff. All three quantities are invariant under rescaling or
+// permutation of the weights.
+//
+// The variance is NaN if there is no positive weight or only a single
+// observation carries weight (that is, n_eff <= 1), in which case the
+// precision of the mean cannot be estimated.
+func (s Sample) weightedStats() (mean, variance, nEff float64) {
+	sumW, sumW2, sumWX := s.weightedSums()
+	if sumW == 0 || sumW2 == 0 {
+		return math.NaN(), math.NaN(), 0
+	}
+	mean = sumWX / sumW
+	// n_eff = V1²/V2, computed as V1/(V2/V1) to avoid squaring V1.
+	nEff = sumW / (sumW2 / sumW)
+
+	scale := s.weightScale()
+	var dev2 kahanSum
+	for i, x := range s.Xs {
+		w := s.Weights[i] / scale
+		d := x - mean
+		dev2.add(w * d * d)
+	}
+	denom := sumW - sumW2/sumW
+	if !(denom > 0) {
+		// No residual degrees of freedom: the variance is undefined.
+		return mean, math.NaN(), nEff
+	}
+	return mean, dev2.value() / denom, nEff
 }
 
 // MeanCI returns the arithmetic mean of xs and its confidence
@@ -168,12 +287,45 @@ func MeanCI(xs []float64, confidence float64) (mean, lo, hi float64) {
 
 // MeanCI returns the arithmetic mean of the Sample and its confidence
 // interval based on the sample standard deviation.
+//
+// For a weighted Sample, the weights are interpreted as reliability
+// weights: they express the relative precision of the observations.
+// The interval uses the unbiased reliability-weighted variance, the
+// Kish effective sample size n_eff = (Σw_i)² / Σw_i², and Student's
+// t-distribution with n_eff-1 degrees of freedom:
+//
+//	μ ± t_{(1-c)/2, n_eff-1} · sqrt(s² / n_eff)
+//
+// The result is invariant under rescaling or permuting the weights,
+// and uniform weights reproduce the interval of the equivalent
+// unweighted sample exactly. If the sample carries too little
+// information to estimate the precision (no positive weight or a
+// single effective observation), the bounds are infinite (or NaN if
+// the mean itself is undefined), rather than reporting a fabricated
+// finite interval.
 func (s Sample) MeanCI(confidence float64) (mean, lo, hi float64) {
-	if len(s.Xs) == 0 || s.Weights == nil {
+	if len(s.Xs) == 0 || s.Weights == nil || s.hasUniformWeights() {
 		return MeanCI(s.Xs, confidence)
 	}
-	// TODO(austin)
-	panic("Weighted MeanCI not implemented")
+
+	mean, variance, nEff := s.weightedStats()
+
+	var w float64
+	if confidence <= 0 {
+		// At confidence level 0, the CI width is 0.
+		w = 0
+	} else if confidence >= 1 || !(nEff > 1) || math.IsNaN(variance) {
+		// With confidence level 1, we don't know anything. This is
+		// also the case if the sample is too small to have a CI.
+		w = math.Inf(1)
+	} else {
+		tdist := TDist{V: nEff - 1}
+		alpha := (1 - confidence) / 2
+		t := -InvCDF(tdist)(alpha)
+		w = t * math.Sqrt(variance/nEff)
+	}
+
+	return mean, mean - w, mean + w
 }
 
 // GeoMean returns the geometric mean of xs. xs must be positive.
@@ -230,12 +382,25 @@ func Variance(xs []float64) float64 {
 	return M2 / float64(len(xs)-1)
 }
 
+// Variance returns the sample variance of the Sample.
+//
+// For a weighted Sample, the weights are interpreted as reliability
+// weights and Variance returns the unbiased reliability-weighted
+// variance Σw_i(x_i-μ)² / (V1 - V2/V1), where V1 = Σw_i and
+// V2 = Σw_i². The result is invariant under rescaling or permuting
+// the weights and equals the unweighted sample variance for uniform
+// weights. It returns NaN if there is no positive weight or only a
+// single observation carries weight, since in that case the variance
+// is undefined.
 func (s Sample) Variance() float64 {
 	if len(s.Xs) == 0 || s.Weights == nil {
 		return Variance(s.Xs)
 	}
-	// TODO(austin)
-	panic("Weighted Variance not implemented")
+	if s.hasUniformWeights() {
+		return Variance(s.Xs)
+	}
+	_, v, _ := s.weightedStats()
+	return v
 }
 
 // StdDev returns the sample standard deviation of xs.
@@ -244,12 +409,14 @@ func StdDev(xs []float64) float64 {
 }
 
 // StdDev returns the sample standard deviation of the Sample.
+//
+// For a weighted Sample this is the square root of the unbiased
+// reliability-weighted variance; see Sample.Variance.
 func (s Sample) StdDev() float64 {
 	if len(s.Xs) == 0 || s.Weights == nil {
 		return StdDev(s.Xs)
 	}
-	// TODO(austin)
-	panic("Weighted StdDev not implemented")
+	return math.Sqrt(s.Variance())
 }
 
 // Quantile returns the sample value X at which q*weight of the sample
