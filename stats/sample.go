@@ -253,8 +253,26 @@ func (s Sample) StdDev() float64 {
 }
 
 // Quantile returns the sample value X at which q*weight of the sample
-// is <= X. This uses interpolation method R8 from Hyndman and Fan
-// (1996).
+// is <= X.
+//
+// For an unweighted sample this uses interpolation method R8 from
+// Hyndman and Fan (1996).
+//
+// For a weighted sample, Quantile assigns each ordered observation a
+// plotting position at the midpoint of its cumulative-weight interval,
+//
+//	r_i = S_(i-1) + w_i/2
+//
+// (where S_(i-1) is the total weight of the observations below X_i
+// and w_i is X_i's own weight), normalizes r by the total weight W,
+// and linearly interpolates between the plotting positions of
+// adjacent observations.  Hence the quantile varies continuously
+// between adjacent observations according to cumulative weight rather
+// than jumping directly to an observed value.  Because only weight
+// ratios enter the computation, the quantile curve is unchanged when
+// all weights are scaled by a common factor and depends only on the
+// number of sample entries, never on the magnitude of the weights.
+// Zero-weighted observations are ignored.
 //
 // q will be capped to the range [0, 1]. If len(xs) == 0 or all
 // weights are 0, returns NaN.
@@ -294,21 +312,46 @@ func (s Sample) Quantile(q float64) float64 {
 			return s.Xs[len(s.Xs)-1]
 		}
 		return s.Xs[k-1] + frac*(s.Xs[k]-s.Xs[k-1])
-	} else {
-		// TODO(austin): Implement interpolation
+	}
 
-		target := s.Weight() * q
+	// Weighted midpoint interpolation.  Work in cumulative-weight
+	// space: the target cumulative weight is r = q*W and each
+	// positive-weighted observation i defines a knot at
+	// r_i = S_(i-1) + w_i/2.  Linearly interpolate X between the
+	// knots of adjacent observations and clamp outside the knots.
+	total := 0.0
+	for _, w := range s.Weights {
+		total += w
+	}
+	if total <= 0 {
+		return math.NaN()
+	}
+	target := q * total
 
-		// TODO(austin) If we had cumulative weights, we could
-		// do this in log time.
-		for i, weight := range s.Weights {
-			target -= weight
-			if target < 0 {
+	cum := 0.0
+	prevR, prevX := math.NaN(), math.NaN()
+	for i, w := range s.Weights {
+		if w <= 0 {
+			// Zero-weighted observations carry no probability.
+			continue
+		}
+		r := cum + w/2
+		if math.IsNaN(prevR) {
+			// At or below the first knot: clamp to the first
+			// positive-weighted observation.
+			if target <= r {
 				return s.Xs[i]
 			}
+		} else if target <= r {
+			frac := (target - prevR) / (r - prevR)
+			return prevX + frac*(s.Xs[i]-prevX)
 		}
-		return s.Xs[len(s.Xs)-1]
+		cum += w
+		prevR, prevX = r, s.Xs[i]
 	}
+	// Above the last knot: clamp to the last positive-weighted
+	// observation.
+	return prevX
 }
 
 // IQR returns the interquartile range of the Sample.
